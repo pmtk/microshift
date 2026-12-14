@@ -44,6 +44,7 @@ Lvmd Runtime Config Is Valid After Replacing With Smaller Config
     ...    produces a valid, correctly truncated runtime config at
     ...    /var/lib/microshift/lvms/lvmd.yaml with no leftover garbage bytes.
     ...    Regression test for USHIFT-6584.
+    ...    A subsequent in-place edit must reach the runtime config without restarting MicroShift.
     [Tags]    ushift-6584
 
     ${small_cfg}=    OperatingSystem.Get File    ${SMALL_LVMD_ASSET}
@@ -51,11 +52,13 @@ Lvmd Runtime Config Is Valid After Replacing With Smaller Config
     Restart MicroShift
     Wait For MicroShift Healthcheck Success
 
-    # Compare user config and runtime config are identical
-    ${user_content}=    Command Should Work    cat /etc/microshift/lvmd.yaml
-    ${runtime_content}=    Command Should Work    cat ${RUNTIME_LVMD_CONFIG}
-    Should Be Equal As Strings    ${user_content}    ${runtime_content}
-    ...    Runtime config does not match user config - file was not properly truncated
+    Command Should Work    cmp /etc/microshift/lvmd.yaml ${RUNTIME_LVMD_CONFIG}
+
+    Command Should Work
+    ...    printf '\\n# LVMD reload probe\\n' | sudo tee -a /etc/microshift/lvmd.yaml > /dev/null
+    ...    sudo_mode=False
+    Wait Until Keyword Succeeds
+    ...    10s    1s    Command Should Work    cmp /etc/microshift/lvmd.yaml ${RUNTIME_LVMD_CONFIG}
 
     # Verify openshift-storage pods are healthy with the new config
     Named Deployment Should Be Available    lvms-operator    openshift-storage    5m

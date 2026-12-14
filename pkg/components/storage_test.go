@@ -2,6 +2,7 @@ package components
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,63 @@ const (
 	runtimeCfgPollTimeout  = 5 * time.Second
 	runtimeCfgSettleDelay  = 500 * time.Millisecond
 )
+
+func TestLoadCSIPluginConfigReloadsChangeDuringStartup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	userPath := filepath.Join(t.TempDir(), "lvmd.yaml")
+	runtimePath := filepath.Join(t.TempDir(), "lvmd.yaml")
+	defaultConfig := &lvmd.Lvmd{SocketName: "/run/lvmd/default.sock"}
+	userConfig := &lvmd.Lvmd{SocketName: "/run/lvmd/user.sock"}
+
+	loadDefault := func() (*lvmd.Lvmd, error) {
+		// Create the file after startup has already checked that it is absent.
+		return defaultConfig, lvmd.SaveLvmdConfigToFile(userConfig, userPath)
+	}
+
+	initial, err := loadCSIPluginConfig(ctx, userPath, runtimePath, loadDefault)
+	if err != nil {
+		t.Fatalf("Failed to load initial LVMD config: %v", err)
+	}
+	if initial.SocketName != defaultConfig.SocketName {
+		t.Fatalf("Initial socket name = %q, want %q", initial.SocketName, defaultConfig.SocketName)
+	}
+	waitForRuntimeCfg(t, runtimePath, userConfig)
+}
+
+func TestLoadCSIPluginConfigReturnsInitialLoadError(t *testing.T) {
+	userPath := filepath.Join(t.TempDir(), "lvmd.yaml")
+	runtimePath := filepath.Join(t.TempDir(), "lvmd.yaml")
+	staleConfig := &lvmd.Lvmd{SocketName: "/run/lvmd/stale.sock"}
+	if err := lvmd.SaveLvmdConfigToFile(staleConfig, runtimePath); err != nil {
+		t.Fatalf("Failed to write stale runtime config: %v", err)
+	}
+
+	loadErr := errors.New("failed to discover volume groups")
+	loadDefault := func() (*lvmd.Lvmd, error) { return nil, loadErr }
+	if _, err := loadCSIPluginConfig(t.Context(), userPath, runtimePath, loadDefault); !errors.Is(err, loadErr) {
+		t.Fatalf("LVMD config load error = %v, want %v", err, loadErr)
+	}
+}
+
+func waitForRuntimeCfg(t *testing.T, path string, expected *lvmd.Lvmd) {
+	t.Helper()
+	deadline := time.Now().Add(runtimeCfgPollTimeout)
+	for {
+		cfg, err := lvmd.NewLvmdConfigFromFile(path)
+		if err == nil {
+			cfg.Message = ""
+			if reflect.DeepEqual(cfg, expected) {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Runtime config %q did not match: got %+v, want %+v (read error: %v)", path, cfg, expected, err)
+		}
+		time.Sleep(runtimeCfgPollInterval)
+	}
+}
 
 func Test_loadCSIPluginConfig(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -34,25 +92,7 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 		SocketName: "the socket should not matter!",
 	}
 
-	waitForRuntimeCfg := func(expected *lvmd.Lvmd) *lvmd.Lvmd {
-		t.Helper()
-		deadline := time.Now().Add(runtimeCfgPollTimeout)
-		for {
-			cfg, err := lvmd.NewLvmdConfigFromFile(testRuntimeCfg)
-			if err == nil {
-				cfg.Message = ""
-				if reflect.DeepEqual(cfg, expected) {
-					return cfg
-				}
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("Timed out waiting for runtime config to match expected config")
-			}
-			time.Sleep(runtimeCfgPollInterval)
-		}
-	}
-
-	readRuntimeCfgAfterSettle := func() *lvmd.Lvmd {
+	readRuntimeCfgAfterSettle := func(t *testing.T) *lvmd.Lvmd {
 		t.Helper()
 		time.Sleep(runtimeCfgSettleDelay)
 		cfg, err := lvmd.NewLvmdConfigFromFile(testRuntimeCfg)
@@ -63,17 +103,12 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 		return cfg
 	}
 
-	previousCfgLoader := defaultCfgLoader
-	defaultCfgLoader = func() (*lvmd.Lvmd, error) {
+	loadDefault := func() (*lvmd.Lvmd, error) {
 		return testDefaultCfgLvmd, nil
 	}
-	t.Cleanup(func() {
-		defaultCfgLoader = previousCfgLoader
-	})
 
-	var runtimeLvmd *lvmd.Lvmd
 	t.Run("default config loading and runtime file init should work when no files exist", func(t *testing.T) {
-		cfg, err := loadCSIPluginConfig(ctx, testUsrCfg, testRuntimeCfg)
+		cfg, err := loadCSIPluginConfig(ctx, testUsrCfg, testRuntimeCfg, loadDefault)
 		if err != nil {
 			t.Fatalf("Failed to load csi plugin config: %v", err)
 		}
@@ -89,7 +124,7 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 			t.Fatalf("Failed to open runtime config file: %v", err)
 		}
 
-		runtimeLvmd = waitForRuntimeCfg(testDefaultCfgLvmd)
+		waitForRuntimeCfg(t, testRuntimeCfg, testDefaultCfgLvmd)
 	})
 
 	var usrLvmd *lvmd.Lvmd
@@ -114,20 +149,16 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 			t.Fatalf("Failed to save user config: %v", err)
 		}
 
-		t.Run("chmod to write only should not affect the watch", func(t *testing.T) {
-			runtimeLvmd = waitForRuntimeCfg(usrLvmd)
+		waitForRuntimeCfg(t, testRuntimeCfg, usrLvmd)
 
+		t.Run("making the user config read-only should not affect the watch", func(t *testing.T) {
 			if err := os.Chmod(testUsrCfg, 0400); err != nil {
 				t.Fatalf("Failed to change user config permissions: %v", err)
 			}
 
-			runtimeLvmd = readRuntimeCfgAfterSettle()
+			runtimeLvmd := readRuntimeCfgAfterSettle(t)
 			if !reflect.DeepEqual(runtimeLvmd, usrLvmd) {
 				t.Fatalf("Expected runtime config to match user config")
-			}
-
-			if err := lvmd.SaveLvmdConfigToFile(usrLvmd, testUsrCfg); err == nil {
-				t.Fatalf("expected usr config to have been updated to Readonly from Chmod (400) and not be writable: %v", err)
 			}
 
 			if err := os.Chmod(testUsrCfg, 0600); err != nil {
@@ -143,7 +174,7 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 				t.Fatalf("Failed to save user config: %v", err)
 			}
 
-			runtimeLvmd = waitForRuntimeCfg(usrLvmd)
+			waitForRuntimeCfg(t, testRuntimeCfg, usrLvmd)
 		})
 	})
 
@@ -151,7 +182,7 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 		if err := os.Remove(testUsrCfg); err != nil {
 			t.Fatalf("Failed to remove user config: %v", err)
 		}
-		runtimeLvmd = waitForRuntimeCfg(testDefaultCfgLvmd)
+		waitForRuntimeCfg(t, testRuntimeCfg, testDefaultCfgLvmd)
 	})
 
 	t.Run("user config watch should be stopped after shutdown", func(t *testing.T) {
@@ -162,9 +193,9 @@ func Test_loadCSIPluginConfig(t *testing.T) {
 			t.Fatalf("Failed to save user config after watch shutdown: %v", err)
 		}
 
-		runtimeLvmd = readRuntimeCfgAfterSettle()
-		if reflect.DeepEqual(runtimeLvmd, usrLvmd) {
-			t.Fatalf("Expected runtime config to not have been updated after watch shutdown, but was equal to new usr config")
+		runtimeLvmd := readRuntimeCfgAfterSettle(t)
+		if !reflect.DeepEqual(runtimeLvmd, testDefaultCfgLvmd) {
+			t.Fatalf("Expected runtime config to keep its defaults after watch shutdown")
 		}
 	})
 }

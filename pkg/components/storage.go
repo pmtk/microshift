@@ -46,6 +46,7 @@ func startCSIPlugin(ctx context.Context, cfg *config.Config, kubeconfigPath stri
 		ctx,
 		usrCfg,
 		runtimeCfg,
+		lvmd.DefaultLvmdConfig,
 	)
 	if err != nil {
 		return err
@@ -193,63 +194,61 @@ func setupPluginResources(ctx context.Context, cfg *config.Config, kubeconfigPat
 	return nil
 }
 
-// loadCSIPluginConfig sets up a file watcher on the configuration directory. It first creates a cancellable context
-// and determines the directory and file path of the configuration file. It then checks if the configuration directory
-// and file exist. If the configuration file exists, it copies the user's configuration, otherwise, it copies the default configuration.
-//
-// The function then creates a new file watcher and adds the configuration directory to the watcher's watch list.
-// It listens for file events in a separate goroutine. If the configuration file is modified, it copies the user's configuration again.
-// If the configuration file is removed, it copies the default configuration. If the file permissions are changed, it logs a warning.
-//
-// The function is designed to ensure that lvms always uses the most recent configuration through its hot-reload mechanism,
-// whether it's user-defined or the default, and reacts to changes in the configuration file in real-time.
-func loadCSIPluginConfig(ctx context.Context,
-	// usrCfg is the user's configuration file.
-	usrCfg string,
-	runtimeCfg string,
-) (*lvmd.Lvmd, error) {
+// loadCSIPluginConfig initializes the runtime config and watches for user config changes.
+func loadCSIPluginConfig(ctx context.Context, usrCfg, runtimeCfg string, loadDefault func() (*lvmd.Lvmd, error)) (_ *lvmd.Lvmd, err error) {
 	usrCfgDir := filepath.Dir(usrCfg)
-	ctx, cancel := context.WithCancelCause(ctx)
-
-	// check if dir exists, otherwise the watcher errors
 	fi, err := os.Stat(usrCfgDir)
 	if err != nil {
-		e := fmt.Errorf("config directory %q cannot be watched: %v", usrCfgDir, err)
-		cancel(e)
-		return nil, e
-	} else if !fi.IsDir() {
-		e := fmt.Errorf("config directory %q is not a directory", usrCfgDir)
-		cancel(e)
-		return nil, e
+		return nil, fmt.Errorf("config directory %q cannot be watched: %w", usrCfgDir, err)
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("config directory %q is not a directory", usrCfgDir)
 	}
 
+	watcher, err := fsnotify.NewWatcher()
+	if err != nil {
+		return nil, fmt.Errorf("unable to set up LVMD config watcher: %w", err)
+	}
+	closeWatcher := func() {
+		if err := watcher.Close(); err != nil {
+			klog.Errorf("unable to close file watcher: %v", err)
+		}
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer func() {
+		if err != nil {
+			cancel(err)
+			closeWatcher()
+		}
+	}()
+
+	// Register before reading the config so changes during startup are queued.
+	if err := watcher.Add(usrCfgDir); err != nil {
+		return nil, fmt.Errorf("unable to watch LVMD config directory %q: %w", usrCfgDir, err)
+	}
 	if _, err := os.Stat(usrCfg); err == nil {
 		copyUserCfg(usrCfg, runtimeCfg, cancel)
 	} else {
-		copyDefaultCfg(runtimeCfg, cancel)
+		copyDefaultCfg(runtimeCfg, loadDefault, cancel)
 	}
 
-	// Create new watcher.
-	go func(ctx context.Context) {
-		watcher, err := fsnotify.NewWatcher()
-		if err != nil {
-			klog.Errorf("unable to set up file watcher: %v", err)
-			return
-		}
-		defer func() {
-			if err := watcher.Close(); err != nil {
-				klog.Errorf("unable to close file watcher: %v", err)
-			}
-		}()
-		if err = watcher.Add(usrCfgDir); err != nil {
-			klog.Errorf("unable to add file path to watcher: %v", err)
-			return
-		}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	cfg, err := lvmd.NewLvmdConfigFromFile(runtimeCfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Handle queued events only after the initial runtime config is ready.
+	go func() {
+		defer closeWatcher()
+		defer cancel(nil)
 
 		for {
 			select {
 			case event, ok := <-watcher.Events:
-				if !ok {
+				if !ok || ctx.Err() != nil {
 					return
 				}
 				if event.Name != usrCfg {
@@ -264,7 +263,7 @@ func loadCSIPluginConfig(ctx context.Context,
 					if _, statErr := os.Stat(usrCfg); statErr != nil {
 						klog.Warningf("lvmd config file %q was removed, this may be due to a reset user configuration or by mistake; "+
 							"now, the new config will be applied from inbuilt defaults", event.Name)
-						copyDefaultCfg(runtimeCfg, cancel)
+						copyDefaultCfg(runtimeCfg, loadDefault, cancel)
 					} else {
 						klog.Infof("lvmd config file %q received remove event but file still exists, re-applying user config", event.Name)
 						copyUserCfg(usrCfg, runtimeCfg, cancel)
@@ -286,9 +285,9 @@ func loadCSIPluginConfig(ctx context.Context,
 				return
 			}
 		}
-	}(ctx)
+	}()
 
-	return lvmd.NewLvmdConfigFromFile(runtimeCfg)
+	return cfg, nil
 }
 
 func copyUserCfg(userCfg string, runtimeCfg string, onFail context.CancelCauseFunc) {
@@ -325,18 +324,14 @@ func copyUserCfg(userCfg string, runtimeCfg string, onFail context.CancelCauseFu
 	}
 }
 
-// defaultCfgLoader is a function that loads the default lvmd configuration.
-// Used for testing overrides as the default loader uses host lvm for volume group detection.
-var defaultCfgLoader = lvmd.DefaultLvmdConfig
-
-func copyDefaultCfg(runtimeCfg string, onFail context.CancelCauseFunc) {
+func copyDefaultCfg(runtimeCfg string, loadDefault func() (*lvmd.Lvmd, error), onFail context.CancelCauseFunc) {
 	if err := os.MkdirAll(filepath.Dir(runtimeCfg), 0755); err != nil {
 		onFail(fmt.Errorf("failed to ensure runtime lvmd config directory: %w", err))
 		return
 	}
 
-	if cfg, err := defaultCfgLoader(); err != nil {
-		onFail(fmt.Errorf("failed to load default lvmd config: %v", err))
+	if cfg, err := loadDefault(); err != nil {
+		onFail(fmt.Errorf("failed to load default lvmd config: %w", err))
 	} else if err := lvmd.SaveLvmdConfigToFile(cfg, runtimeCfg); err != nil {
 		onFail(fmt.Errorf("failed to save default lvmd config: %w", err))
 	}
